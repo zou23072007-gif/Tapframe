@@ -1,0 +1,41 @@
+name: Build unsigned Tapframe IPA
+on:
+  workflow_dispatch:
+  push:
+    paths:
+      - "Tapframe-v2.zip"
+      - ".github/workflows/build-ipa.yml"
+jobs:
+  build:
+    runs-on: macos-14
+    steps:
+      - uses: actions/checkout@v4
+      - name: Unzip app package
+        run: |
+          unzip -o Tapframe-v2.zip
+          ls -la
+      - name: Show Xcode version and schemes
+        run: |
+          xcodebuild -version
+          cd Tapframe.swiftpm && xcodebuild -list || true
+      - name: Build Tapframe (unsigned)
+        run: |
+          set -euo pipefail
+          cd Tapframe.swiftpm
+          xcodebuild build -scheme Tapframe -destination "generic/platform=iOS" -derivedDataPath ../DerivedData CODE_SIGNING_ALLOWED=NO CODE_SIGNING_REQUIRED=NO CODE_SIGN_IDENTITY=""
+      - name: Package unsigned IPA
+        run: |
+          set -euo pipefail
+          APP=$(find DerivedData/Build/Products -name "Tapframe.app" -maxdepth 3 | head -1)
+          echo "App bundle: $APP"
+          test -n "$APP"
+          mkdir -p Payload
+          cp -R "$APP" Payload/
+          zip -r Tapframe-unsigned.ipa Payload
+          ls -lh Tapframe-unsigned.ipa
+      - name: Upload IPA artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: Tapframe-unsigned-ipa
+          path: Tapframe-unsigned.ipa
+          retention-days: 30
