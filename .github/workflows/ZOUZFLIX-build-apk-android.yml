@@ -1,0 +1,48 @@
+name: Build ZOUZFLIX Android APK
+on:
+  push:
+    paths:
+      - "ZOUZFLIX-android.zip"
+      - ".github/workflows/build-zouzflix-android.yml"
+  workflow_dispatch:
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Unpack project (if uploaded as zip)
+        run: |
+          if [ -f ZOUZFLIX-android.zip ]; then
+            mkdir -p zouzflix-android-src
+            unzip -o -q ZOUZFLIX-android.zip -d zouzflix-android-src
+            # zip may contain a top-level folder or files at root
+            if [ -f zouzflix-android-src/settings.gradle.kts ]; then
+              echo "PROJECT_DIR=zouzflix-android-src" >> $GITHUB_ENV
+            else
+              d=$(find zouzflix-android-src -maxdepth 2 -name settings.gradle.kts | head -1 | xargs dirname)
+              echo "PROJECT_DIR=$d" >> $GITHUB_ENV
+            fi
+          else
+            echo "PROJECT_DIR=." >> $GITHUB_ENV
+          fi
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: "17"
+      - name: Make wrapper executable
+        working-directory: ${{ env.PROJECT_DIR }}
+        run: chmod +x gradlew
+      - name: Build debug APK
+        working-directory: ${{ env.PROJECT_DIR }}
+        run: ./gradlew assembleDebug --stacktrace
+      - name: Verify APK contents
+        working-directory: ${{ env.PROJECT_DIR }}
+        run: |
+          APK=$(find app/build/outputs/apk/debug -name "*.apk" | head -1)
+          echo "APK=$APK"; ls -lh "$APK"
+          unzip -l "$APK" | grep -E "assets/Web/(index.html|assets/index-.*\.js)" || (echo "WEB ASSETS MISSING" && exit 1)
+          cp "$APK" ZOUZFLIX.apk
+      - uses: actions/upload-artifact@v4
+        with:
+          name: ZOUZFLIX-android-apk
+          path: ${{ env.PROJECT_DIR }}/ZOUZFLIX.apk
