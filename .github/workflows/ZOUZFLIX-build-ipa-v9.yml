@@ -105,13 +105,25 @@ jobs:
               exit 1
               ;;
           esac
-          PLATFORM=$(xcrun vtool -show-build "$APP/Frameworks/VLCKit.framework/VLCKit" | awk '/platform/{print $2; exit}')
-          echo "VLCKit platform: $PLATFORM"
-          if [ "$PLATFORM" != "IOS" ]; then
-            echo "::error::VLCKit platform is $PLATFORM, expected IOS (simulator slice embedded)"
+          PLATFORM=$(xcrun vtool -show-build "$APP/Frameworks/VLCKit.framework/VLCKit" | awk '/platform/{print $2; exit}' || true)
+          echo "VLCKit platform: ${PLATFORM:-<none>}"
+          # VLCKit device slice is built with old LC_VERSION_MIN_IPHONEOS,
+          # not LC_BUILD_VERSION, so vtool platform is empty — that is NOT
+          # a simulator. Simulator slices carry platform IOSSIMULATOR.
+          LOAD_CMDS=$(otool -l "$APP/Frameworks/VLCKit.framework/VLCKit")
+          echo "$LOAD_CMDS" | grep -E "LC_BUILD_VERSION|LC_VERSION_MIN|platform" || true
+          if echo "$LOAD_CMDS" | grep -qi "IOSSIMULATOR"; then
+            echo "::error::VLCKit is IOSSIMULATOR slice, refusing"
             exit 1
           fi
-          echo "VLCKit device slice verified: arm64, platform IOS"
+          if [ "$PLATFORM" = "IOS" ]; then
+            echo "VLCKit device slice verified: arm64, platform IOS"
+          elif [ -z "$PLATFORM" ] && echo "$LOAD_CMDS" | grep -q "LC_VERSION_MIN_IPHONEOS"; then
+            echo "VLCKit device slice verified: arm64, LC_VERSION_MIN_IPHONEOS"
+          else
+            echo "::error::VLCKit platform is ${PLATFORM:-<none>}, expected IOS or LC_VERSION_MIN_IPHONEOS"
+            exit 1
+          fi
           # Ensure @executable_path/Frameworks rpath exists
           if ! otool -l "$APP/ZOUZFLIX" | grep -A2 LC_RPATH | grep -q "@executable_path/Frameworks"; then
             install_name_tool -add_rpath "@executable_path/Frameworks" "$APP/ZOUZFLIX" || true
@@ -201,10 +213,30 @@ jobs:
           # never the ios-arm64_x86_64-simulator slice.
           file Payload/ZOUZFLIX.app/Frameworks/VLCKit.framework/VLCKit
           lipo -info Payload/ZOUZFLIX.app/Frameworks/VLCKit.framework/VLCKit
-          xcrun vtool -show-build Payload/ZOUZFLIX.app/Frameworks/VLCKit.framework/VLCKit
-          FINAL_PLATFORM=$(xcrun vtool -show-build Payload/ZOUZFLIX.app/Frameworks/VLCKit.framework/VLCKit | awk '/platform/{print $2; exit}')
-          if [ "$FINAL_PLATFORM" != "IOS" ]; then
-            echo "::error::Packaged VLCKit platform $FINAL_PLATFORM != IOS, refusing to zip"
+          xcrun vtool -show-build Payload/ZOUZFLIX.app/Frameworks/VLCKit.framework/VLCKit || true
+          FINAL_PLATFORM=$(xcrun vtool -show-build Payload/ZOUZFLIX.app/Frameworks/VLCKit.framework/VLCKit | awk '/platform/{print $2; exit}' || true)
+          FINAL_ARCHS=$(lipo -archs Payload/ZOUZFLIX.app/Frameworks/VLCKit.framework/VLCKit)
+          FINAL_CMDS=$(otool -l Payload/ZOUZFLIX.app/Frameworks/VLCKit.framework/VLCKit)
+          echo "Packaged VLCKit platform: ${FINAL_PLATFORM:-<none>} archs: $FINAL_ARCHS"
+          echo "$FINAL_CMDS" | grep -E "LC_BUILD_VERSION|LC_VERSION_MIN|platform" || true
+          case " $FINAL_ARCHS " in
+            *" x86_64 "*)
+              echo "::error::Packaged VLCKit contains x86_64 (simulator), refusing to zip"
+              exit 1
+              ;;
+            *" arm64 "*) ;;
+            *) echo "::error::Packaged VLCKit missing arm64: $FINAL_ARCHS"; exit 1 ;;
+          esac
+          if echo "$FINAL_CMDS" | grep -qi "IOSSIMULATOR"; then
+            echo "::error::Packaged VLCKit is IOSSIMULATOR slice, refusing to zip"
+            exit 1
+          fi
+          if [ "$FINAL_PLATFORM" = "IOS" ]; then
+            echo "Packaged VLCKit verified: platform IOS"
+          elif [ -z "$FINAL_PLATFORM" ] && echo "$FINAL_CMDS" | grep -q "LC_VERSION_MIN_IPHONEOS"; then
+            echo "Packaged VLCKit verified: LC_VERSION_MIN_IPHONEOS"
+          else
+            echo "::error::Packaged VLCKit platform ${FINAL_PLATFORM:-<none>} not IOS / LC_VERSION_MIN_IPHONEOS, refusing to zip"
             exit 1
           fi
           zip -r ZOUZFLIX-unsigned.ipa Payload
