@@ -1,0 +1,133 @@
+name: Build unsigned ZOUZFLIX IPA
+on:
+  workflow_dispatch:
+  push:
+    paths:
+      - "ZOUZFLIX-v9.zip"
+      - ".github/workflows/build-ipa.yml"
+      - ".github/workflows/ZOUZFLIX-build-ipa-v9.yml"
+jobs:
+  build:
+    runs-on: macos-15-intel
+    steps:
+      - uses: actions/checkout@v4
+      - name: Unzip app package
+        run: |
+          unzip -o ZOUZFLIX-v9.zip
+          ls -la
+      - name: Show Xcode version and schemes
+        run: |
+          xcodebuild -version
+          cd ZOUZFLIX.swiftpm && xcodebuild -list || true
+      - name: Build ZOUZFLIX (unsigned)
+        run: |
+          set -o pipefail
+          cd ZOUZFLIX.swiftpm
+          xcodebuild build -scheme ZOUZFLIX -destination "generic/platform=iOS" -derivedDataPath ../DerivedData CODE_SIGNING_ALLOWED=NO CODE_SIGNING_REQUIRED=NO CODE_SIGN_IDENTITY="" CODE_SIGN_STYLE=Manual DEVELOPMENT_TEAM="" PROVISIONING_PROFILE_SPECIFIER="" 2>&1 | tee ../build.log
+      - name: Surface build errors as annotations
+        if: failure()
+        run: |
+          if [ -f build.log ]; then
+            grep -E "error:" build.log | head -50 | while IFS= read -r line; do
+              echo "::error::${line}"
+            done
+            echo "----- last 80 lines of build.log -----"
+            tail -80 build.log
+          else
+            echo "::error::build.log not found"
+          fi
+      - name: Upload build log
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: build-log
+          path: build.log
+          if-no-files-found: ignore
+          retention-days: 30
+      - name: Inject exact app icon and package unsigned IPA
+        run: |
+          set -euo pipefail
+          APP=$(find DerivedData/Build/Products -name "ZOUZFLIX.app" -maxdepth 3 | head -1)
+          echo "App bundle: $APP"
+          test -n "$APP"
+          ICON_SRC="IconAssets/Assets.xcassets/AppIcon.appiconset/icon-1024.png"
+          test -f "$ICON_SRC"
+          # Preferred: compile his real asset catalog into the .app,
+          # replacing the placeholder Assets.car from Package.swift.
+          if xcrun actool IconAssets/Assets.xcassets \
+               --compile "$APP" \
+               --output-format human-readable-text \
+               --notices --warnings --errors \
+               --output-partial-info-plist /tmp/icon-partial.plist \
+               --app-icon AppIcon \
+               --accent-color AccentColor \
+               --target-device iphone --target-device ipad \
+               --minimum-deployment-target 16.0 \
+               --platform iphoneos; then
+            echo "actool icon injection OK"
+            PB=/usr/libexec/PlistBuddy
+            $PB -c "Set :CFBundleIconName AppIcon" "$APP/Info.plist" \
+              || $PB -c "Add :CFBundleIconName string AppIcon" "$APP/Info.plist"
+            # Playgrounds leaves nested CFBundleIcons pointing at
+            # __PlaceholderAppIcon; iPad can prefer that over the
+            # top-level name, so point every icon entry at AppIcon.
+            $PB -c "Set :CFBundleIcons:CFBundlePrimaryIcon:CFBundleIconName AppIcon" "$APP/Info.plist" || true
+            $PB -c "Set :CFBundleIcons:CFBundlePrimaryIcon:CFBundleIconFiles:0 AppIcon60x60" "$APP/Info.plist" || true
+            $PB -c "Set :CFBundleIcons~ipad:CFBundlePrimaryIcon:CFBundleIconName AppIcon" "$APP/Info.plist" || true
+            $PB -c "Set :CFBundleIcons~ipad:CFBundlePrimaryIcon:CFBundleIconFiles:0 AppIcon60x60" "$APP/Info.plist" || true
+            $PB -c "Set :CFBundleIcons~ipad:CFBundlePrimaryIcon:CFBundleIconFiles:1 AppIcon76x76" "$APP/Info.plist" || true
+            $PB -c "Set :NSAccentColorName AccentColor" "$APP/Info.plist" || true
+            rm -f "$APP"/__PlaceholderAppIcon*.png
+          else
+            echo "::warning::actool failed, falling back to loose icon PNGs"
+            rm -f "$APP/Assets.car"
+            for spec in "120 AppIcon60x60@2x" "180 AppIcon60x60@3x" \
+                        "152 AppIcon76x76@2x" "167 AppIcon83.5x83.5@2x" \
+                        "80 AppIcon40x40@2x" "120 AppIcon40x40@3x" \
+                        "58 AppIcon29x29@2x" "87 AppIcon29x29@3x" \
+                        "1024 AppIcon1024x1024"; do
+              set -- $spec
+              sips -z "$1" "$1" "$ICON_SRC" --out "$APP/$2.png" >/dev/null
+            done
+            PB=/usr/libexec/PlistBuddy
+            $PB -c "Set :CFBundleIconName AppIcon" "$APP/Info.plist" \
+              || $PB -c "Add :CFBundleIconName string AppIcon" "$APP/Info.plist"
+            $PB -c "Delete :CFBundleIcons" "$APP/Info.plist" || true
+            $PB -c "Delete :CFBundleIcons~ipad" "$APP/Info.plist" || true
+            $PB -c "Add :CFBundleIcons dict" "$APP/Info.plist"
+            $PB -c "Add :CFBundleIcons:CFBundlePrimaryIcon dict" "$APP/Info.plist"
+            $PB -c "Add :CFBundleIcons:CFBundlePrimaryIcon:CFBundleIconFiles array" "$APP/Info.plist"
+            i=0
+            for name in AppIcon60x60@2x AppIcon60x60@3x AppIcon76x76@2x \
+                        AppIcon83.5x83.5@2x AppIcon40x40@2x AppIcon40x40@3x \
+                        AppIcon29x29@2x AppIcon29x29@3x; do
+              $PB -c "Add :CFBundleIcons:CFBundlePrimaryIcon:CFBundleIconFiles:$i string $name" "$APP/Info.plist"
+              i=$((i+1))
+            done
+            $PB -c "Add :CFBundleIcons:CFBundlePrimaryIcon:CFBundleIconName string AppIcon" "$APP/Info.plist" || true
+            $PB -c "Add :CFBundleIcons~ipad dict" "$APP/Info.plist"
+            $PB -c "Add :CFBundleIcons~ipad:CFBundlePrimaryIcon dict" "$APP/Info.plist"
+            $PB -c "Add :CFBundleIcons~ipad:CFBundlePrimaryIcon:CFBundleIconName string AppIcon" "$APP/Info.plist"
+            $PB -c "Add :CFBundleIcons~ipad:CFBundlePrimaryIcon:CFBundleIconFiles array" "$APP/Info.plist"
+            $PB -c "Add :CFBundleIcons~ipad:CFBundlePrimaryIcon:CFBundleIconFiles:0 string AppIcon60x60@2x" "$APP/Info.plist"
+            $PB -c "Add :CFBundleIcons~ipad:CFBundlePrimaryIcon:CFBundleIconFiles:1 string AppIcon76x76@2x" "$APP/Info.plist"
+            $PB -c "Add :CFBundleIcons~ipad:CFBundlePrimaryIcon:CFBundleIconFiles:2 string AppIcon83.5x83.5@2x" "$APP/Info.plist"
+            $PB -c "Set :NSAccentColorName AccentColor" "$APP/Info.plist" \
+              || $PB -c "Add :NSAccentColorName string AccentColor" "$APP/Info.plist"
+            rm -f "$APP"/__PlaceholderAppIcon*.png
+          fi
+          echo "--- icon entries in Info.plist ---"
+          /usr/libexec/PlistBuddy -c "Print :CFBundleIconName" "$APP/Info.plist" || true
+          /usr/libexec/PlistBuddy -c "Print :CFBundleIcons" "$APP/Info.plist" || true
+          ls -la "$APP" | grep -iE 'icon|Assets.car' || true
+          rm -rf Payload
+          mkdir -p Payload
+          cp -R "$APP" Payload/
+          zip -r ZOUZFLIX-unsigned.ipa Payload
+          ls -lh ZOUZFLIX-unsigned.ipa
+      - name: Upload IPA artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: ZOUZFLIX-unsigned-ipa
+          path: ZOUZFLIX-unsigned.ipa
+          retention-days: 30
