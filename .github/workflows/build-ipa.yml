@@ -1,9 +1,9 @@
-name: Build unsigned Tapframe IPA
+name: Build unsigned ZOUZFLIX IPA
 on:
   workflow_dispatch:
   push:
     paths:
-      - "Tapframe-v4.zip"
+      - "ZOUZFLIX-v6.zip"
       - ".github/workflows/build-ipa.yml"
 jobs:
   build:
@@ -12,23 +12,28 @@ jobs:
       - uses: actions/checkout@v4
       - name: Unzip app package
         run: |
-          unzip -o Tapframe-v4.zip
+          unzip -o ZOUZFLIX-v6.zip
           ls -la
       - name: Show Xcode version and schemes
         run: |
           xcodebuild -version
-          cd Tapframe.swiftpm && xcodebuild -list || true
-      - name: Build Tapframe (unsigned)
+          cd ZOUZFLIX.swiftpm && xcodebuild -list || true
+      - name: Build ZOUZFLIX (unsigned)
         run: |
           set -o pipefail
-          cd Tapframe.swiftpm
-          xcodebuild build -scheme Tapframe -destination "generic/platform=iOS" -derivedDataPath ../DerivedData CODE_SIGNING_ALLOWED=NO CODE_SIGNING_REQUIRED=NO CODE_SIGN_IDENTITY="" CODE_SIGN_STYLE=Manual DEVELOPMENT_TEAM="" PROVISIONING_PROFILE_SPECIFIER="" 2>&1 | tee ../build.log
+          cd ZOUZFLIX.swiftpm
+          xcodebuild build -scheme ZOUZFLIX -destination "generic/platform=iOS" -derivedDataPath ../DerivedData CODE_SIGNING_ALLOWED=NO CODE_SIGNING_REQUIRED=NO CODE_SIGN_IDENTITY="" CODE_SIGN_STYLE=Manual DEVELOPMENT_TEAM="" PROVISIONING_PROFILE_SPECIFIER="" 2>&1 | tee ../build.log
       - name: Surface build errors as annotations
         if: failure()
         run: |
           if [ -f build.log ]; then
-            grep -E "error:" build.log | head -50 | while IFS= read -r line; do echo "::error::${line}"; done
+            grep -E "error:" build.log | head -50 | while IFS= read -r line; do
+              echo "::error::${line}"
+            done
+            echo "----- last 80 lines of build.log -----"
             tail -80 build.log
+          else
+            echo "::error::build.log not found"
           fi
       - name: Upload build log
         if: always()
@@ -41,16 +46,16 @@ jobs:
       - name: Package unsigned IPA
         run: |
           set -euo pipefail
-          APP=$(find DerivedData/Build/Products -name "Tapframe.app" -maxdepth 3 | head -1)
+          APP=$(find DerivedData/Build/Products -name "ZOUZFLIX.app" -maxdepth 3 | head -1)
           echo "App bundle: $APP"
           test -n "$APP"
           mkdir -p Payload
           cp -R "$APP" Payload/
-          zip -r Tapframe-unsigned.ipa Payload
-          ls -lh Tapframe-unsigned.ipa
+          zip -r ZOUZFLIX-unsigned.ipa Payload
+          ls -lh ZOUZFLIX-unsigned.ipa
       - name: Upload IPA artifact
         uses: actions/upload-artifact@v4
         with:
-          name: Tapframe-unsigned-ipa
-          path: Tapframe-unsigned.ipa
+          name: ZOUZFLIX-unsigned-ipa
+          path: ZOUZFLIX-unsigned.ipa
           retention-days: 30
