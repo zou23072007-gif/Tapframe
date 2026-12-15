@@ -52,24 +52,66 @@ jobs:
           echo "--- linked libs ---"
           otool -L "$APP/ZOUZFLIX" || true
           for d in "$APP"/*.debug.dylib; do [ -f "$d" ] && otool -L "$d" || true; done
-          if [ ! -d "$APP/Frameworks/VLCKit.framework" ]; then
-            echo "VLCKit not embedded by SwiftPM app product; embedding manually"
-            # Prefer device slice from the XCFramework artifact, else any built copy
-            FW=$(find DerivedData/SourcePackages -path "*ios-arm64*/VLCKit.framework" -type d | head -1)
-            if [ -z "$FW" ]; then FW=$(find DerivedData -name "VLCKit.framework" -type d | grep -v Simulator | head -1); fi
-            echo "VLCKit source: $FW"
-            test -n "$FW"
-            mkdir -p "$APP/Frameworks"
-            ditto "$FW" "$APP/Frameworks/VLCKit.framework"
+          # ALWAYS embed the exact device slice. NOTE: a glob like
+          # *ios-arm64*/ also matches ios-arm64_x86_64-simulator, and find
+          # returns it first — that simulator slice crashes on device.
+          # Match the exact ios-arm64 path component, nothing else.
+          echo "--- all VLCKit.framework candidates ---"
+          find DerivedData -name "VLCKit.framework" -type d || true
+          FW=$(find DerivedData/SourcePackages -path "*/ios-arm64/VLCKit.framework" -type d | grep -vi simulator | head -1)
+          if [ -z "$FW" ]; then
+            FW=$(find DerivedData -path "*/ios-arm64/VLCKit.framework" -type d | grep -vi simulator | head -1)
           fi
-          # Embed any other dynamic frameworks the binary links from DerivedData
-          for fw in $(find DerivedData/Build/Products -maxdepth 4 -name "*.framework" -type d); do
+          echo "VLCKit source (device slice): $FW"
+          if [ -z "$FW" ]; then
+            echo "::error::No exact ios-arm64/VLCKit.framework device slice found"
+            exit 1
+          fi
+          case "$FW" in
+            *[Ss]imulator*)
+              echo "::error::Refusing simulator VLCKit slice: $FW"
+              exit 1
+              ;;
+          esac
+          # Replace whatever is there (SwiftPM may have embedded the
+          # simulator slice) with the verified device slice.
+          mkdir -p "$APP/Frameworks"
+          rm -rf "$APP/Frameworks/VLCKit.framework"
+          ditto "$FW" "$APP/Frameworks/VLCKit.framework"
+          # Embed any other dynamic frameworks the binary links from
+          # device build products only (never simulator products).
+          for fw in $(find DerivedData/Build/Products -maxdepth 4 -name "*.framework" -type d | grep -vi simulator); do
             name=$(basename "$fw")
-            if [ ! -d "$APP/Frameworks/$name" ]; then ditto "$fw" "$APP/Frameworks/$name"; fi
+            if [ "$name" != "VLCKit.framework" ] && [ ! -d "$APP/Frameworks/$name" ]; then
+              ditto "$fw" "$APP/Frameworks/$name"
+            fi
           done
           ls -laR "$APP/Frameworks"
           test -f "$APP/Frameworks/VLCKit.framework/VLCKit"
+          echo "--- VLCKit slice verification ---"
           file "$APP/Frameworks/VLCKit.framework/VLCKit"
+          lipo -info "$APP/Frameworks/VLCKit.framework/VLCKit"
+          xcrun vtool -show-build "$APP/Frameworks/VLCKit.framework/VLCKit" || true
+          otool -l "$APP/Frameworks/VLCKit.framework/VLCKit" | grep -A4 LC_BUILD_VERSION || true
+          ARCHS=$(lipo -archs "$APP/Frameworks/VLCKit.framework/VLCKit")
+          echo "VLCKit archs: $ARCHS"
+          case " $ARCHS " in
+            *" arm64 "*) ;;
+            *) echo "::error::VLCKit missing arm64 slice: $ARCHS"; exit 1 ;;
+          esac
+          case " $ARCHS " in
+            *" x86_64 "*)
+              echo "::error::VLCKit contains x86_64 (simulator slice): $ARCHS"
+              exit 1
+              ;;
+          esac
+          PLATFORM=$(xcrun vtool -show-build "$APP/Frameworks/VLCKit.framework/VLCKit" | awk '/platform/{print $2; exit}')
+          echo "VLCKit platform: $PLATFORM"
+          if [ "$PLATFORM" != "IOS" ]; then
+            echo "::error::VLCKit platform is $PLATFORM, expected IOS (simulator slice embedded)"
+            exit 1
+          fi
+          echo "VLCKit device slice verified: arm64, platform IOS"
           # Ensure @executable_path/Frameworks rpath exists
           if ! otool -l "$APP/ZOUZFLIX" | grep -A2 LC_RPATH | grep -q "@executable_path/Frameworks"; then
             install_name_tool -add_rpath "@executable_path/Frameworks" "$APP/ZOUZFLIX" || true
@@ -155,6 +197,16 @@ jobs:
           mkdir -p Payload
           cp -R "$APP" Payload/
           test -f Payload/ZOUZFLIX.app/Frameworks/VLCKit.framework/VLCKit
+          # Final gate: packaged VLCKit must be device arm64 / platform IOS,
+          # never the ios-arm64_x86_64-simulator slice.
+          file Payload/ZOUZFLIX.app/Frameworks/VLCKit.framework/VLCKit
+          lipo -info Payload/ZOUZFLIX.app/Frameworks/VLCKit.framework/VLCKit
+          xcrun vtool -show-build Payload/ZOUZFLIX.app/Frameworks/VLCKit.framework/VLCKit
+          FINAL_PLATFORM=$(xcrun vtool -show-build Payload/ZOUZFLIX.app/Frameworks/VLCKit.framework/VLCKit | awk '/platform/{print $2; exit}')
+          if [ "$FINAL_PLATFORM" != "IOS" ]; then
+            echo "::error::Packaged VLCKit platform $FINAL_PLATFORM != IOS, refusing to zip"
+            exit 1
+          fi
           zip -r ZOUZFLIX-unsigned.ipa Payload
           unzip -l ZOUZFLIX-unsigned.ipa | grep -E "Frameworks|VLCKit"
           ls -lh ZOUZFLIX-unsigned.ipa
