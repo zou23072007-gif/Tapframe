@@ -23,7 +23,7 @@ jobs:
         run: |
           set -o pipefail
           cd ZOUZFLIX.swiftpm
-          xcodebuild build -scheme ZOUZFLIX -destination "generic/platform=iOS" -derivedDataPath ../DerivedData CODE_SIGNING_ALLOWED=NO CODE_SIGNING_REQUIRED=NO CODE_SIGN_IDENTITY="" CODE_SIGN_STYLE=Manual DEVELOPMENT_TEAM="" PROVISIONING_PROFILE_SPECIFIER="" 2>&1 | tee ../build.log
+          xcodebuild build -configuration Release -scheme ZOUZFLIX -destination "generic/platform=iOS" -derivedDataPath ../DerivedData CODE_SIGNING_ALLOWED=NO CODE_SIGNING_REQUIRED=NO CODE_SIGN_IDENTITY="" CODE_SIGN_STYLE=Manual DEVELOPMENT_TEAM="" PROVISIONING_PROFILE_SPECIFIER="" 2>&1 | tee ../build.log
       - name: Surface build errors as annotations
         if: failure()
         run: |
@@ -44,6 +44,37 @@ jobs:
           path: build.log
           if-no-files-found: ignore
           retention-days: 30
+      - name: Embed VLCKit framework (dyld crash fix)
+        run: |
+          set -euo pipefail
+          APP=$(find DerivedData/Build/Products -name "ZOUZFLIX.app" -maxdepth 3 | head -1)
+          echo "App: $APP"; ls -la "$APP"
+          echo "--- linked libs ---"
+          otool -L "$APP/ZOUZFLIX" || true
+          for d in "$APP"/*.debug.dylib; do [ -f "$d" ] && otool -L "$d" || true; done
+          if [ ! -d "$APP/Frameworks/VLCKit.framework" ]; then
+            echo "VLCKit not embedded by SwiftPM app product; embedding manually"
+            # Prefer device slice from the XCFramework artifact, else any built copy
+            FW=$(find DerivedData/SourcePackages -path "*ios-arm64*/VLCKit.framework" -type d | head -1)
+            if [ -z "$FW" ]; then FW=$(find DerivedData -name "VLCKit.framework" -type d | grep -v Simulator | head -1); fi
+            echo "VLCKit source: $FW"
+            test -n "$FW"
+            mkdir -p "$APP/Frameworks"
+            ditto "$FW" "$APP/Frameworks/VLCKit.framework"
+          fi
+          # Embed any other dynamic frameworks the binary links from DerivedData
+          for fw in $(find DerivedData/Build/Products -maxdepth 4 -name "*.framework" -type d); do
+            name=$(basename "$fw")
+            if [ ! -d "$APP/Frameworks/$name" ]; then ditto "$fw" "$APP/Frameworks/$name"; fi
+          done
+          ls -laR "$APP/Frameworks"
+          test -f "$APP/Frameworks/VLCKit.framework/VLCKit"
+          file "$APP/Frameworks/VLCKit.framework/VLCKit"
+          # Ensure @executable_path/Frameworks rpath exists
+          if ! otool -l "$APP/ZOUZFLIX" | grep -A2 LC_RPATH | grep -q "@executable_path/Frameworks"; then
+            install_name_tool -add_rpath "@executable_path/Frameworks" "$APP/ZOUZFLIX" || true
+          fi
+          otool -l "$APP/ZOUZFLIX" | grep -A2 LC_RPATH || true
       - name: Inject exact app icon and package unsigned IPA
         run: |
           set -euo pipefail
@@ -123,7 +154,9 @@ jobs:
           rm -rf Payload
           mkdir -p Payload
           cp -R "$APP" Payload/
+          test -f Payload/ZOUZFLIX.app/Frameworks/VLCKit.framework/VLCKit
           zip -r ZOUZFLIX-unsigned.ipa Payload
+          unzip -l ZOUZFLIX-unsigned.ipa | grep -E "Frameworks|VLCKit"
           ls -lh ZOUZFLIX-unsigned.ipa
       - name: Upload IPA artifact
         uses: actions/upload-artifact@v4
