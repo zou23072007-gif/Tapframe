@@ -44,7 +44,7 @@ jobs:
           path: build.log
           if-no-files-found: ignore
           retention-days: 30
-      - name: Embed VLCKit framework (dyld crash fix)
+      - name: Embed dynamic frameworks (MPVKit/libmpv dyld safety)
         run: |
           set -euo pipefail
           APP=$(find DerivedData/Build/Products -name "ZOUZFLIX.app" -maxdepth 3 | head -1)
@@ -52,78 +52,61 @@ jobs:
           echo "--- linked libs ---"
           otool -L "$APP/ZOUZFLIX" || true
           for d in "$APP"/*.debug.dylib; do [ -f "$d" ] && otool -L "$d" || true; done
-          # ALWAYS embed the exact device slice. NOTE: a glob like
-          # *ios-arm64*/ also matches ios-arm64_x86_64-simulator, and find
-          # returns it first — that simulator slice crashes on device.
-          # Match the exact ios-arm64 path component, nothing else.
-          echo "--- all VLCKit.framework candidates ---"
-          find DerivedData -name "VLCKit.framework" -type d || true
-          FW=$(find DerivedData/SourcePackages -path "*/ios-arm64/VLCKit.framework" -type d | grep -vi simulator | head -1)
-          if [ -z "$FW" ]; then
-            FW=$(find DerivedData -path "*/ios-arm64/VLCKit.framework" -type d | grep -vi simulator | head -1)
-          fi
-          echo "VLCKit source (device slice): $FW"
-          if [ -z "$FW" ]; then
-            echo "::error::No exact ios-arm64/VLCKit.framework device slice found"
-            exit 1
-          fi
-          case "$FW" in
-            *[Ss]imulator*)
-              echo "::error::Refusing simulator VLCKit slice: $FW"
-              exit 1
-              ;;
-          esac
-          # Replace whatever is there (SwiftPM may have embedded the
-          # simulator slice) with the verified device slice.
+          # iOS engine is libmpv via MPVKit 1.0.0 (LGPL). Its XCFrameworks
+          # are mostly static (linked into the binary, nothing to embed),
+          # but SwiftPM's Playgrounds app product does not embed dynamic
+          # frameworks, so embed every dynamic .framework the binary
+          # links via @rpath that is missing from the .app. Device slices
+          # only: exact ios-arm64 path component, NEVER a simulator slice
+          # (a glob like *ios-arm64*/ also matches ios-arm64_x86_64-
+          # simulator and that crashes on device).
           mkdir -p "$APP/Frameworks"
-          rm -rf "$APP/Frameworks/VLCKit.framework"
-          ditto "$FW" "$APP/Frameworks/VLCKit.framework"
-          # Embed any other dynamic frameworks the binary links from
-          # device build products only (never simulator products).
-          for fw in $(find DerivedData/Build/Products -maxdepth 4 -name "*.framework" -type d | grep -vi simulator); do
-            name=$(basename "$fw")
-            if [ "$name" != "VLCKit.framework" ] && [ ! -d "$APP/Frameworks/$name" ]; then
-              ditto "$fw" "$APP/Frameworks/$name"
+          rm -rf "$APP/Frameworks/VLCKit.framework"  # old engine, gone
+          LINKED=$(otool -L "$APP/ZOUZFLIX" | awk '{print $1}' | grep -E '^@rpath/[^/]+\.framework/' || true)
+          for d in "$APP"/*.debug.dylib; do
+            [ -f "$d" ] && LINKED="$LINKED
+          $(otool -L "$d" | awk '{print $1}' | grep -E '^@rpath/[^/]+\.framework/' || true)"
+          done
+          echo "--- @rpath frameworks linked ---"; echo "$LINKED"
+          for ref in $LINKED; do
+            name=$(echo "$ref" | sed -E 's#^@rpath/([^/]+\.framework)/.*#\1#')
+            if [ -d "$APP/Frameworks/$name" ]; then
+              echo "Already embedded: $name"; continue
+            fi
+            FW=$(find DerivedData/Build/Products -maxdepth 4 -name "$name" -type d | grep -vi simulator | head -1)
+            if [ -z "$FW" ]; then
+              FW=$(find DerivedData/SourcePackages -path "*/ios-arm64/$name" -type d | grep -vi simulator | head -1)
+            fi
+            if [ -z "$FW" ]; then
+              echo "::error::Linked $name not found in device products/SourcePackages"
+              find DerivedData -name "$name" -type d || true
+              exit 1
+            fi
+            case "$FW" in
+              *[Ss]imulator*) echo "::error::Refusing simulator slice: $FW"; exit 1 ;;
+            esac
+            echo "Embedding $name from $FW"
+            ditto "$FW" "$APP/Frameworks/$name"
+          done
+          # Verify every embedded framework: arm64, no x86_64, not simulator.
+          for fw in "$APP"/Frameworks/*.framework; do
+            [ -d "$fw" ] || continue
+            bin="$fw/$(basename "$fw" .framework)"
+            [ -f "$bin" ] || continue
+            echo "--- $fw ---"
+            file "$bin" || true
+            ARCHS=$(lipo -archs "$bin" 2>/dev/null || echo "")
+            echo "archs: $ARCHS"
+            case " $ARCHS " in
+              *" x86_64 "*) echo "::error::$fw contains x86_64 (simulator)"; exit 1 ;;
+              *" arm64 "*) ;;
+              *) echo "::warning::$fw archs unreadable: $ARCHS" ;;
+            esac
+            if otool -l "$bin" | grep -qi "IOSSIMULATOR"; then
+              echo "::error::$fw is IOSSIMULATOR slice, refusing"; exit 1
             fi
           done
-          ls -laR "$APP/Frameworks"
-          test -f "$APP/Frameworks/VLCKit.framework/VLCKit"
-          echo "--- VLCKit slice verification ---"
-          file "$APP/Frameworks/VLCKit.framework/VLCKit"
-          lipo -info "$APP/Frameworks/VLCKit.framework/VLCKit"
-          xcrun vtool -show-build "$APP/Frameworks/VLCKit.framework/VLCKit" || true
-          otool -l "$APP/Frameworks/VLCKit.framework/VLCKit" | grep -A4 LC_BUILD_VERSION || true
-          ARCHS=$(lipo -archs "$APP/Frameworks/VLCKit.framework/VLCKit")
-          echo "VLCKit archs: $ARCHS"
-          case " $ARCHS " in
-            *" arm64 "*) ;;
-            *) echo "::error::VLCKit missing arm64 slice: $ARCHS"; exit 1 ;;
-          esac
-          case " $ARCHS " in
-            *" x86_64 "*)
-              echo "::error::VLCKit contains x86_64 (simulator slice): $ARCHS"
-              exit 1
-              ;;
-          esac
-          PLATFORM=$(xcrun vtool -show-build "$APP/Frameworks/VLCKit.framework/VLCKit" | awk '/platform/{print $2; exit}' || true)
-          echo "VLCKit platform: ${PLATFORM:-<none>}"
-          # VLCKit device slice is built with old LC_VERSION_MIN_IPHONEOS,
-          # not LC_BUILD_VERSION, so vtool platform is empty — that is NOT
-          # a simulator. Simulator slices carry platform IOSSIMULATOR.
-          LOAD_CMDS=$(otool -l "$APP/Frameworks/VLCKit.framework/VLCKit")
-          echo "$LOAD_CMDS" | grep -E "LC_BUILD_VERSION|LC_VERSION_MIN|platform" || true
-          if echo "$LOAD_CMDS" | grep -qi "IOSSIMULATOR"; then
-            echo "::error::VLCKit is IOSSIMULATOR slice, refusing"
-            exit 1
-          fi
-          if [ "$PLATFORM" = "IOS" ]; then
-            echo "VLCKit device slice verified: arm64, platform IOS"
-          elif [ -z "$PLATFORM" ] && echo "$LOAD_CMDS" | grep -q "LC_VERSION_MIN_IPHONEOS"; then
-            echo "VLCKit device slice verified: arm64, LC_VERSION_MIN_IPHONEOS"
-          else
-            echo "::error::VLCKit platform is ${PLATFORM:-<none>}, expected IOS or LC_VERSION_MIN_IPHONEOS"
-            exit 1
-          fi
+          ls -laR "$APP/Frameworks" || true
           # Ensure @executable_path/Frameworks rpath exists
           if ! otool -l "$APP/ZOUZFLIX" | grep -A2 LC_RPATH | grep -q "@executable_path/Frameworks"; then
             install_name_tool -add_rpath "@executable_path/Frameworks" "$APP/ZOUZFLIX" || true
@@ -201,6 +184,25 @@ jobs:
               || $PB -c "Add :NSAccentColorName string AccentColor" "$APP/Info.plist"
             rm -f "$APP"/__PlaceholderAppIcon*.png
           fi
+          # ATS: allow cleartext media + local networking so localhost
+          # P2P services (TorrServer / Stremio streaming service on
+          # 127.0.0.1) and plain-http streams play in libmpv/
+          # URLSession instead of being blocked by App Transport
+          # Security. Delete-then-Add keeps this idempotent on re-runs.
+          PB=/usr/libexec/PlistBuddy
+          $PB -c "Delete :NSAppTransportSecurity" "$APP/Info.plist" || true
+          $PB -c "Add :NSAppTransportSecurity dict" "$APP/Info.plist"
+          $PB -c "Add :NSAppTransportSecurity:NSAllowsLocalNetworking bool true" "$APP/Info.plist"
+          $PB -c "Add :NSAppTransportSecurity:NSAllowsArbitraryLoadsForMedia bool true" "$APP/Info.plist"
+          $PB -c "Add :NSAppTransportSecurity:NSExceptionDomains dict" "$APP/Info.plist"
+          $PB -c "Add :NSAppTransportSecurity:NSExceptionDomains:localhost dict" "$APP/Info.plist"
+          $PB -c "Add :NSAppTransportSecurity:NSExceptionDomains:localhost:NSTemporaryExceptionAllowsInsecureHTTPLoads bool true" "$APP/Info.plist"
+          $PB -c "Add :NSAppTransportSecurity:NSExceptionDomains:localhost:NSIncludesSubdomains bool true" "$APP/Info.plist"
+          $PB -c "Add :NSAppTransportSecurity:NSExceptionDomains:127.0.0.1 dict" "$APP/Info.plist"
+          $PB -c "Add :NSAppTransportSecurity:NSExceptionDomains:127.0.0.1:NSTemporaryExceptionAllowsInsecureHTTPLoads bool true" "$APP/Info.plist"
+          $PB -c "Add :NSAppTransportSecurity:NSExceptionDomains:127.0.0.1:NSIncludesSubdomains bool true" "$APP/Info.plist"
+          echo "--- ATS entries in Info.plist ---"
+          $PB -c "Print :NSAppTransportSecurity" "$APP/Info.plist"
           echo "--- icon entries in Info.plist ---"
           /usr/libexec/PlistBuddy -c "Print :CFBundleIconName" "$APP/Info.plist" || true
           /usr/libexec/PlistBuddy -c "Print :CFBundleIcons" "$APP/Info.plist" || true
@@ -208,39 +210,18 @@ jobs:
           rm -rf Payload
           mkdir -p Payload
           cp -R "$APP" Payload/
-          test -f Payload/ZOUZFLIX.app/Frameworks/VLCKit.framework/VLCKit
-          # Final gate: packaged VLCKit must be device arm64 / platform IOS,
-          # never the ios-arm64_x86_64-simulator slice.
-          file Payload/ZOUZFLIX.app/Frameworks/VLCKit.framework/VLCKit
-          lipo -info Payload/ZOUZFLIX.app/Frameworks/VLCKit.framework/VLCKit
-          xcrun vtool -show-build Payload/ZOUZFLIX.app/Frameworks/VLCKit.framework/VLCKit || true
-          FINAL_PLATFORM=$(xcrun vtool -show-build Payload/ZOUZFLIX.app/Frameworks/VLCKit.framework/VLCKit | awk '/platform/{print $2; exit}' || true)
-          FINAL_ARCHS=$(lipo -archs Payload/ZOUZFLIX.app/Frameworks/VLCKit.framework/VLCKit)
-          FINAL_CMDS=$(otool -l Payload/ZOUZFLIX.app/Frameworks/VLCKit.framework/VLCKit)
-          echo "Packaged VLCKit platform: ${FINAL_PLATFORM:-<none>} archs: $FINAL_ARCHS"
-          echo "$FINAL_CMDS" | grep -E "LC_BUILD_VERSION|LC_VERSION_MIN|platform" || true
-          case " $FINAL_ARCHS " in
-            *" x86_64 "*)
-              echo "::error::Packaged VLCKit contains x86_64 (simulator), refusing to zip"
-              exit 1
-              ;;
-            *" arm64 "*) ;;
-            *) echo "::error::Packaged VLCKit missing arm64: $FINAL_ARCHS"; exit 1 ;;
-          esac
-          if echo "$FINAL_CMDS" | grep -qi "IOSSIMULATOR"; then
-            echo "::error::Packaged VLCKit is IOSSIMULATOR slice, refusing to zip"
-            exit 1
-          fi
-          if [ "$FINAL_PLATFORM" = "IOS" ]; then
-            echo "Packaged VLCKit verified: platform IOS"
-          elif [ -z "$FINAL_PLATFORM" ] && echo "$FINAL_CMDS" | grep -q "LC_VERSION_MIN_IPHONEOS"; then
-            echo "Packaged VLCKit verified: LC_VERSION_MIN_IPHONEOS"
-          else
-            echo "::error::Packaged VLCKit platform ${FINAL_PLATFORM:-<none>} not IOS / LC_VERSION_MIN_IPHONEOS, refusing to zip"
-            exit 1
-          fi
+          # Final gate: no VLCKit (old engine), web UI present, and
+          # every @rpath framework the binary links is embedded.
+          test ! -d Payload/ZOUZFLIX.app/Frameworks/VLCKit.framework
+          find Payload/ZOUZFLIX.app -name "index.html" | grep -q .
+          for ref in $(otool -L Payload/ZOUZFLIX.app/ZOUZFLIX | awk '{print $1}' | grep -E '^@rpath/[^/]+\.framework/' || true); do
+            name=$(echo "$ref" | sed -E 's#^@rpath/([^/]+\.framework)/.*#\1#')
+            test -d "Payload/ZOUZFLIX.app/Frameworks/$name" || {
+              echo "::error::Linked $name missing from packaged IPA"; exit 1; }
+            echo "Packaged framework OK: $name"
+          done
           zip -r ZOUZFLIX-unsigned.ipa Payload
-          unzip -l ZOUZFLIX-unsigned.ipa | grep -E "Frameworks|VLCKit"
+          unzip -l ZOUZFLIX-unsigned.ipa | grep -E "Frameworks|index.html" || true
           ls -lh ZOUZFLIX-unsigned.ipa
       - name: Upload IPA artifact
         uses: actions/upload-artifact@v4
