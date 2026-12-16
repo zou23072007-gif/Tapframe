@@ -15,6 +15,91 @@ jobs:
         run: |
           unzip -o ZOUZFLIX-v9.zip
           ls -la
+      - name: Cache libtorrent arm64-iOS build
+        uses: actions/cache@v4
+        with:
+          path: ~/p2p-deps
+          key: libtorrent-2.0.11-boost-1.86.0-ios16-arm64-v1
+      - name: Build libtorrent + P2P bridge XCFramework (required)
+        # Own C bridge (Bridge/torrent_bridge.cpp) over libtorrent
+        # 2.0.11 (BSD) + Boost 1.86 headers, cross-compiled arm64
+        # iOS. No GPL libtorrent_flutter, no stub: any failure here
+        # fails the IPA build. OpenSSL/GnuTLS find is disabled so
+        # CMake cannot pick up a host macOS OpenSSL; libtorrent uses
+        # built-in SHA-1 (DHT/UDP/HTTP trackers + peer encryption;
+        # HTTPS trackers unsupported).
+        run: |
+          set -euo pipefail
+          DEPS="$HOME/p2p-deps"
+          mkdir -p "$DEPS"
+          SDK=$(xcrun --sdk iphoneos --show-sdk-path)
+          echo "SDK: $SDK"
+          if [ ! -f "$DEPS/libtorrent-rasterbar.a" ] || [ ! -d "$DEPS/lt-include" ] || [ ! -d "$DEPS/boost_1_86_0/boost" ]; then
+            cd "$DEPS"
+            curl -fsSL -o boost.tgz https://archives.boost.io/release/1.86.0/source/boost_1_86_0.tar.gz
+            echo "2575e74ffc3ef1cd0babac2c1ee8bdb5782a0ee672b1912da40e5b4b591ca01f  boost.tgz" | shasum -a 256 -c -
+            rm -rf boost_1_86_0
+            tar xzf boost.tgz boost_1_86_0/boost
+            rm -rf lt lt-build
+            git clone --depth 1 --branch v2.0.11 --recurse-submodules --shallow-submodules https://github.com/arvidn/libtorrent.git lt
+            test "$(git -C lt rev-parse HEAD)" = "9d7443f467147d1784fb7516d2a882db1abb5a8b"
+            cmake -S lt -B lt-build \
+              -DCMAKE_SYSTEM_NAME=iOS \
+              -DCMAKE_OSX_ARCHITECTURES=arm64 \
+              -DCMAKE_OSX_DEPLOYMENT_TARGET=16.0 \
+              -DCMAKE_OSX_SYSROOT="$SDK" \
+              -DCMAKE_C_COMPILER="$(xcrun -f clang)" \
+              -DCMAKE_CXX_COMPILER="$(xcrun -f clang++)" \
+              -DCMAKE_TRY_COMPILE_TARGET_TYPE=STATIC_LIBRARY \
+              -DCMAKE_BUILD_TYPE=Release \
+              -DBUILD_SHARED_LIBS=OFF \
+              -Ddeprecated-functions=OFF \
+              -Dencryption=ON \
+              -DCMAKE_DISABLE_FIND_PACKAGE_OpenSSL=TRUE \
+              -DCMAKE_DISABLE_FIND_PACKAGE_GnuTLS=TRUE \
+              -DBoost_NO_SYSTEM_PATHS=ON \
+              -DBOOST_ROOT="$DEPS/boost_1_86_0" \
+              -DBoost_INCLUDE_DIR="$DEPS/boost_1_86_0" \
+              -DCMAKE_CXX_FLAGS=-w
+            cmake --build lt-build -j"$(sysctl -n hw.ncpu)"
+            cp lt-build/libtorrent-rasterbar.a "$DEPS/"
+            rm -rf "$DEPS/lt-include"
+            cp -R lt/include "$DEPS/lt-include"
+            rm -rf lt lt-build boost.tgz
+          fi
+          ls -lh "$DEPS/libtorrent-rasterbar.a"
+          file "$DEPS/libtorrent-rasterbar.a" || true
+          # Compile our bridge against the same headers/defines.
+          xcrun --sdk iphoneos clang++ -std=c++17 -O2 -arch arm64 \
+            -miphoneos-version-min=16.0 -isysroot "$SDK" \
+            -I ZOUZFLIX.swiftpm/Bridge/include \
+            -I "$DEPS/lt-include" -I "$DEPS/boost_1_86_0" \
+            -DTORRENT_NO_DEPRECATE -DBOOST_ASIO_ENABLE_CANCELIO \
+            -DBOOST_ASIO_NO_DEPRECATED -Wno-deprecated-declarations \
+            -c ZOUZFLIX.swiftpm/Bridge/torrent_bridge.cpp -o /tmp/bridge.o
+          libtool -static -o /tmp/libLibtorrentBridge.a \
+            /tmp/bridge.o "$DEPS/libtorrent-rasterbar.a"
+          rm -rf /tmp/bridge-headers
+          mkdir -p /tmp/bridge-headers
+          cp ZOUZFLIX.swiftpm/Bridge/include/LibtorrentBridge.h /tmp/bridge-headers/
+          cp ZOUZFLIX.swiftpm/Bridge/module.modulemap /tmp/bridge-headers/
+          mkdir -p ZOUZFLIX.swiftpm/Frameworks
+          rm -rf ZOUZFLIX.swiftpm/Frameworks/LibtorrentBridge.xcframework
+          xcodebuild -create-xcframework \
+            -library /tmp/libLibtorrentBridge.a \
+            -headers /tmp/bridge-headers \
+            -output ZOUZFLIX.swiftpm/Frameworks/LibtorrentBridge.xcframework
+          # Verify: ios-arm64 slice only, arm64, lt_* symbols present.
+          find ZOUZFLIX.swiftpm/Frameworks/LibtorrentBridge.xcframework -maxdepth 3
+          LIB=$(find ZOUZFLIX.swiftpm/Frameworks/LibtorrentBridge.xcframework -name "libLibtorrentBridge.a" | head -1)
+          test -n "$LIB"
+          case "$LIB" in *simulator*) echo "::error::simulator slice"; exit 1;; esac
+          lipo -archs "$LIB" | grep -qw arm64
+          if lipo -archs "$LIB" | grep -qw x86_64; then echo "::error::x86_64 in bridge"; exit 1; fi
+          for sym in lt_create_session lt_last_error lt_add_magnet lt_torrent_has_metadata lt_start_stream lt_get_stats lt_stop_stream lt_remove_torrent lt_set_max_connections; do
+            nm -gU "$LIB" | grep -q " _${sym}$" || { echo "::error::missing $sym"; exit 1; }
+          done
+          echo "P2P bridge XCFramework OK: $LIB"
       - name: Show Xcode version and schemes
         run: |
           xcodebuild -version
