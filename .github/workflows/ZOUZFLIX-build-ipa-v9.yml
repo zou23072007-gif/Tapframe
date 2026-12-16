@@ -111,7 +111,25 @@ jobs:
         run: |
           set -o pipefail
           cd ZOUZFLIX.swiftpm
-          xcodebuild build -configuration Release -scheme ZOUZFLIX -destination "generic/platform=iOS" -derivedDataPath ../DerivedData CODE_SIGNING_ALLOWED=NO CODE_SIGNING_REQUIRED=NO CODE_SIGN_IDENTITY="" CODE_SIGN_STYLE=Manual DEVELOPMENT_TEAM="" PROVISIONING_PROFILE_SPECIFIER="" 2>&1 | tee ../build.log
+          # Scheme generation for SwiftPM app products is flaky on CI
+          # (runs #26/#28: scheme missing, re-run green). Resolve +
+          # list first, retry build up to 3 times on scheme error only.
+          xcodebuild -resolvePackageDependencies || true
+          xcodebuild -list || true
+          attempt=1
+          while true; do
+            if xcodebuild build -configuration Release -scheme ZOUZFLIX -destination "generic/platform=iOS" -derivedDataPath ../DerivedData CODE_SIGNING_ALLOWED=NO CODE_SIGNING_REQUIRED=NO CODE_SIGN_IDENTITY="" CODE_SIGN_STYLE=Manual DEVELOPMENT_TEAM="" PROVISIONING_PROFILE_SPECIFIER="" 2>&1 | tee ../build.log; then
+              break
+            fi
+            if [ "$attempt" -ge 3 ] || ! grep -q "does not contain a scheme" ../build.log; then
+              exit 65
+            fi
+            attempt=$((attempt+1))
+            echo "Scheme flake, retry $attempt"
+            rm -rf ../DerivedData .swiftpm/xcode
+            xcodebuild -list || true
+            sleep 10
+          done
       - name: Surface build errors as annotations
         if: failure()
         run: |
