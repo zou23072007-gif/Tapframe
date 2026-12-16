@@ -98,8 +98,9 @@ jobs:
           case "$LIB" in *simulator*) echo "::error::simulator slice"; exit 1;; esac
           lipo -archs "$LIB" | grep -qw arm64
           if lipo -archs "$LIB" | grep -qw x86_64; then echo "::error::x86_64 in bridge"; exit 1; fi
+          nm -gU "$LIB" > /tmp/bridge-symbols.txt
           for sym in lt_create_session lt_last_error lt_add_magnet lt_torrent_has_metadata lt_start_stream lt_get_stats lt_stop_stream lt_remove_torrent lt_set_max_connections; do
-            nm -gU "$LIB" | grep -q " _${sym}$" || { echo "::error::missing $sym"; exit 1; }
+            grep -q " _${sym}$" /tmp/bridge-symbols.txt || { echo "::error::missing $sym"; grep " lt_" /tmp/bridge-symbols.txt | head -20; exit 1; }
           done
           echo "P2P bridge XCFramework OK: $LIB"
       - name: Show Xcode version and schemes
