@@ -69,6 +69,8 @@ jobs:
           fi
           ls -lh "$DEPS/libtorrent-rasterbar.a"
           file "$DEPS/libtorrent-rasterbar.a" || true
+          cd "$GITHUB_WORKSPACE"
+          test -f ZOUZFLIX.swiftpm/Bridge/torrent_bridge.cpp
           # Compile our bridge against the same headers/defines.
           xcrun --sdk iphoneos clang++ -std=c++17 -O2 -arch arm64 \
             -miphoneos-version-min=16.0 -isysroot "$SDK" \
